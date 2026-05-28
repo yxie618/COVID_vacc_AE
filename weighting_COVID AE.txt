@@ -1,0 +1,106 @@
+
+
+
+data cohort_cov;
+merge data.cohort_&target_tag (in=a) data.hxvacc_&target_tag 
+data.cov_stop_&target_tag  data.cov_specialty_&target_tag  data.cov_cmrb_&target_tag data.oc_ae_&target_tag cohort_cov_hd(in=b)
+ ;
+by patienticn t0;
+if a and b;
+if t0>=&erabegin and t0<=&eraend;
+end;
+
+run;
+proc means data=cohort_cov  noprint;
+var t0;
+output out=stat mean=t0m std=t0s;
+run;
+
+data stat;
+set stat;
+call symput ("t0m",t0m);
+call symput ("t0s",t0s);
+run;
+
+data cohort_cov;
+set cohort_cov;
+t01=(t0-&t0m )/ &t0s ;
+run;
+
+
+
+  proc logistic data=formodel ;
+    class  &catlist /param=reference;
+;
+    model treat(event='1') = &catlist &spline &cont &hdselect
+
+;
+
+    output out=work.trial_1 p=ps;
+  run;
+
+
+proc freq data=trial_1;
+table treat/out=freq;
+run;
+
+data freq;
+set freq;
+if treat=0 then call symput ("p0",percent/100);
+if treat=1 then call symput ("p1",percent/100);
+run;
+
+
+ data ps;
+  set trial_1;
+  if treat=1 then do;
+  attwt=1;
+  iptw=&p1/ps;
+  olwt=1-ps;
+  end;
+if treat=0 then do;
+  attwt=ps/(1-ps);
+  iptw=&p0/(1-ps);
+  olwt=ps;
+  end;
+
+run;
+
+proc univariate data=ps;
+var attwt iptw;
+class treat;
+output out=trun pctlpts=99.95 99.9 99.5 pctlpre=attwt iptw;
+run;
+
+data trun;
+set trun;
+if treat=0 then do;
+call symput ("atttc0",attwt99_9);
+call symput ("iptwtc0",iptw99_9);
+end;
+if treat=1 then do;
+call symput ("atttc1",attwt99_9);
+call symput ("iptwtc1",iptw99_9);
+end;
+run;
+
+
+data ps1;
+set ps;
+if treat=0 then do;
+attwt_tc=min(attwt,&atttc0 );
+iptw_tc=min(iptw,&iptwtc0 );
+end;
+
+if treat=1 then do;
+attwt_tc=min(attwt,&atttc1 );
+iptw_tc=min(iptw,&iptwtc1 );
+end;
+
+keep patienticn treat era t0 attwt attwt_tc iptw_tc olwt death_date futurevaccdate;
+run;
+
+
+data data.ps_&era;
+set ps1;
+run;

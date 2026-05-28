@@ -1,0 +1,301 @@
+
+
+data baseps;
+set data.ps_xbb data.ps_kp data.ps_biv;
+keep patienticn t0 treat era iptw_tc;
+run;
+
+proc freq data=baseps;
+table era/out=zzz;
+weight iptw_tc;
+run;
+
+
+data zzz;
+set zzz;
+if era="biv" then call symput("P_biv",percent/100);
+if era="xbb" then call symput("P_xbb",percent/100);
+if era="kp" then call symput("P_kp",percent/100);
+run;
+
+
+data model;
+set data.cohort_flu_tv(in=a) data.cohort_covid_tv(in=b);
+
+run;
+
+proc sql;
+create table model as
+select a.*, b.* from 
+model as a left join baseps as b
+on a.patienticn=b.patienticn and a.t0=b.t0;
+quit;
+
+
+
+data model;
+set model;
+if treat=0 then finalwt=iptw_tc*cumdeathwt_death*cumvaccwt_vacc;
+else if treat=1 then finalwt=iptw_tc*cumdeathwt_death;
+
+id=catx("-",patienticn,era);
+keep PatientICN treat t0 period finalwt startdate stopdate id era iptw_tc;
+run;
+
+proc univariate data=model;
+var finalwt;
+run;
+
+
+proc glimmix data=model outdesign=model2 nofit;
+effect  periodsp=spline( period /naturalcubic details basis=tpf(noint) knotmethod=list(1 4 9)) ;
+model period= periodsp;
+run;
+
+
+
+proc sql;
+create table model3 as
+select a.*, b.patienticn, b.t0, b.* 
+from model2 as a left join outcomedata AS b
+	ON a.PatientICN = b.PatientICN AND a.T0 = b.T0;
+	quit;
+
+	
+
+%macro protocol (outcome);
+
+data model4;
+set model3;
+outcomeevent=0;
+if oc_&outcome >=startdate and oc_&outcome <=stopdate then outcomeevent=1;
+else if 0<=oc_&outcome <=startdate then delete;
+
+/**remove hx**/
+if hx_&outcome <=0 and t0_&outcome <=0;
+
+keep PatientICN era id treat outcomeevent finalwt _X2 _X3 iptw_tc ;
+run;
+
+
+
+
+
+ods output geeemppest=pe GEERCov=cov;
+proc genmod data=model4 ;
+class id    era /ref=last;
+model outcomeevent(ref="0")= _X2 _X3 
+treat  _X2*treat _X3*treat era 
+ /link=logit dist=bin covb;
+ weight finalwt;
+repeated subject=id/type=ind corrw covb ;
+run;
+
+
+
+data label;
+set pe;
+where estimate^=0 ;
+if parm='era' then parm=level1;
+run;
+
+data pe1;
+set pe;
+where estimate^=0 ;
+retain beta1-beta8;
+array beta[8] beta1-beta8;
+_type_='PARMS';
+_name_='time';
+beta[_n_]=estimate;
+
+if _n_=8 then output;
+keep  beta1-beta8 _type_ _name_;
+
+
+run;
+
+
+data cov1;
+set cov;
+length _name_ $128.;
+_type_='COV';
+
+run;
+
+
+
+proc iml;
+use cov1;
+read all var _all_ into cov2;
+use pe1;
+read all var _all_ into pe2;
+Numsamples=1000;
+call randseed(12);
+X=randnormal(numsamples,pe2,cov2);
+create zzz from x;
+append from x;
+close zzz;
+quit;
+
+
+
+data label1;
+set label; if level1="" then level1=Parm;
+old_name=compress("col"||put(_n_,2.1));
+new_name=compress(translate(Parm,"_","*"));
+keep old_name new_name;
+run;
+
+proc sql noprint;
+select catx("=", old_name,new_name) into : rename_list SEPARATED by ' '
+from label1;
+quit;
+
+
+
+ proc datasets library=work nolist;
+ modify zzz;
+ rename &rename_list;
+ quit;
+
+data zzz;
+set zzz;
+rnum=_n_;
+z=1;
+
+run;
+
+proc sort data=model3 out=time(keep=_X2 _X3 ) nodupkey;
+by _X2;
+run;
+
+data time;
+set time;
+rename _X2=time1 _X3=time2 ;
+z=1;run;
+
+
+
+proc sql;
+create table zzz1 as
+select a.*, b.* from 
+zzz as a, time as b 
+where a.z=b.z;
+quit;
+
+proc sort data=zzz1;
+by rnum time1;
+run;
+
+
+
+data flurate;
+set zzz1;
+by rnum time1;
+flu_hz=exp(intercept+time1*_X2+time2*_X3+ biv* &p_biv +kp*&p_kp);
+flu_hz=flu_hz/(1+flu_hz);
+
+retain flu_sur;
+if first.rnum then flu_sur=1;
+flu_sur=flu_sur*(1-flu_hz);
+
+
+covid_hz=exp(intercept+time1*_X2+time2*_X3 +treat + time1* _X2_treat + time2* _X3_treat+ biv* &p_biv +kp*&p_kp );
+
+covid_hz=covid_hz/(1+covid_hz);
+
+retain covid_sur;
+if first.rnum then covid_sur=1;
+covid_sur=covid_sur*(1-covid_hz);
+
+covid_HR=exp(treat+ time1* _X2_treat + time2* _X3_treat );
+
+flu_rate=(1-flu_sur);
+covid_rate=(1-covid_sur);
+
+covid_IRR=covid_rate/flu_rate;
+run;
+
+
+data flurate1;
+set flurate;
+
+flu_rate=flu_rate*100000;
+covid_rate=covid_rate*100000;
+flu_instantrate=flu_instantrate*100000;
+covid_instantrate=covid_instantrate*100000;
+
+ratediff=covid_rate-flu_rate;
+
+run;
+
+
+proc univariate data=flurate1 noprint;
+var flu_rate covid_rate flu_instantrate covid_instantrate covid_hr covid_IRR ratediff;
+class time1;
+output out=ci pctlpts=2.5 50 97.5 pctlpre=flu_rate covid_rate flu_instantrate covid_instantrate covid_hr covid_IRR ratediff;
+run;
+
+
+data CI2;
+set ci;
+length name $64.;
+flu_rate=catx("",round(flu_rate50,0.01),"(",round(flu_rate2_5,0.01),",",round(flu_rate97_5,0.01),")");
+covid_rate=catx("",round(covid_rate50,0.01),"(",round(covid_rate2_5,0.01),",",round(covid_rate97_5,0.01),")");
+flu_instantrate=catx("",round(flu_instantrate50,0.01),"(",round(flu_instantrate2_5,0.01),",",round(flu_instantrate97_5,0.01),")");
+covid_instantrate=catx("",round(covid_instantrate50,0.01),"(",round(covid_instantrate2_5,0.01),",",round(covid_instantrate97_5,0.01),")");
+
+covid_irr=catx("",round(covid_irr50,0.01),"(",round(covid_irr2_5,0.01),",",round(covid_irr97_5,0.01),")");
+covid_hr=catx("",round(covid_hr50,0.01),"(",round(covid_hr2_5,0.01),",",round(covid_hr97_5,0.01),")");
+
+ratediff=catx("",round(ratediff50,0.01),"(",round(ratediff2_5,0.01),",",round(ratediff97_5,0.01),")");
+
+
+keep name flu_rate covid_rate flu_instantrate covid_instantrate covid_hr covid_IRR time1 ratediff era
+;
+run;
+
+
+
+
+%end;
+
+
+data data.result_detail;;
+set data.result_detail;
+
+
+%if (&count0 =0 or &count1 =0) or (&count0 + &count1 < 20) %then final11;
+%else CI2;;
+
+run;
+
+
+
+
+%mend;
+
+data data.result_detail;
+set _null_;
+length name $32. flu_rate $32. covid_rate $32. flu_instantrate $32. covid_instantrate $32. covid_irr $32. covid_hr $32.;
+run;
+
+
+
+
+%LET list =
+
+
+
+
+%macro loop(begin,end);
+%do q=&begin %to &end;
+%let manifest=%scan(&&list,&q);
+
+%protocol(outcome=&&manifest);
+
+%end;
+%mend;
+
+
+%loop(1,1);
